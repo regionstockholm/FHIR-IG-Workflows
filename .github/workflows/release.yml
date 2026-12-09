@@ -1,0 +1,233 @@
+name: Release IG
+
+# Creates a release of an IG in the IG repo itself. Nothing is written to
+# regionstockholm/pub: uploading the release there is a separate, manual step.
+#
+# The IG is built and then run through IG Publisher's publication mode
+# (-go-publish) against a read-only copy of the existing web root from the
+# pub repo. The publisher writes the version folder, refreshes the IG root,
+# package-list.json, history.html and the feeds. What the publication changed
+# is attached to a GitHub Release in the IG repo as
+# <package-id>-<version>-publication.zip, with paths from the root of the pub
+# repo, ready to be unpacked there.
+#
+# Release tags have no "v" prefix: 2.3.0, 2.3.0-rc1. Only a tag creates a
+# GitHub Release. A run on a branch is a test: the same publication is made
+# and kept as a workflow artifact, but no release is created.
+#
+# publication-request.json in the IG repo holds what changes per release
+# (desc, mode, status, sequence). package-id, version and path are filled in
+# from sushi-config.yaml so they cannot drift from the IG.
+#
+# Caller needs: permissions contents: write.
+
+on:
+  workflow_call:
+    inputs:
+      pub-repo:
+        description: Repo whose web root is read, never written, to continue the publication history.
+        type: string
+        default: regionstockholm/pub
+      pub-branch:
+        type: string
+        default: main
+      web-dir:
+        description: Folder in the pub repo that is the IG web root.
+        type: string
+        default: docs/fhir/implementationguide
+      tx-server:
+        description: Terminology server for both the build and the publication run.
+        type: string
+        default: https://tx.fhir.org/r4
+      java-memory:
+        description: Java heap for the publication run.
+        type: string
+        default: 8g
+      publisher-version:
+        description: >-
+          IG Publisher release, or latest. Leave empty for the version
+          fhir-ig-workflows pins (see actions/setup-ig-tools).
+        type: string
+        default: ''
+
+env:
+  PUB_REPO: ${{ inputs.pub-repo }}
+  PUB_BRANCH: ${{ inputs.pub-branch }}
+  WEB_DIR: ${{ inputs.web-dir }}
+
+jobs:
+  release:
+    name: Release IG
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
+      - name: Check version, tag and publication request
+        id: meta
+        working-directory: source
+        run: |
+          VERSION=$(grep '^version:' sushi-config.yaml | awk '{print $2}' | tr -d "\"'")
+          PACKAGE_ID=$(grep '^id:' sushi-config.yaml | awk '{print $2}' | tr -d "\"'")
+          CANONICAL=$(grep '^canonical:' sushi-config.yaml | awk '{print $2}' | tr -d "\"'")
+
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$VERSION" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match version ${VERSION} in sushi-config.yaml."
+            exit 1
+          fi
+          if [ ! -f publication-request.json ]; then
+            echo "::error::publication-request.json is missing."
+            exit 1
+          fi
+          if [ -z "$(jq -r '.desc // empty' publication-request.json)" ]; then
+            echo "::error::publication-request.json has no desc for this release."
+            exit 1
+          fi
+          jq --arg id "$PACKAGE_ID" --arg v "$VERSION" --arg path "${CANONICAL%/}/${VERSION}" \
+            '."package-id" = $id | .version = $v | .path = $path' \
+            publication-request.json > "$RUNNER_TEMP/publication-request.json"
+          mv "$RUNNER_TEMP/publication-request.json" publication-request.json
+          cat publication-request.json
+          if [ -f package-list.json ]; then
+            echo "::error::package-list.json must not be in the IG repo; the publisher keeps it in the web root."
+            exit 1
+          fi
+
+          # The IG's folder in the web root is the last segment of its canonical.
+          CODE="${CANONICAL%/}"
+          CODE="${CODE##*/}"
+          {
+            echo "version=${VERSION}"
+            echo "package_id=${PACKAGE_ID}"
+            echo "code=${CODE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing ${PACKAGE_ID}#${VERSION} as ${WEB_DIR}/${CODE}"
+
+      - uses: regionstockholm/FHIR-IG-Workflows/actions/setup-ig-tools@v1
+        with:
+          working-directory: source
+          publisher-version: ${{ inputs.publisher-version }}
+
+      - name: Build IG
+        id: build
+        working-directory: source
+        run: |
+          sushi .
+          # The publication run rebuilds the IG and refuses to continue if it
+          # gets more errors, warnings or hints than this build, so both have
+          # to use the same terminology server.
+          TX="${{ inputs.tx-server }}"
+          if ! java -jar input-cache/publisher.jar -ig ig.ini -tx "$TX"; then
+            echo "TX attempt failed, retrying in 30s..."
+            sleep 30
+            java -jar input-cache/publisher.jar -ig ig.ini -tx "$TX"
+          fi
+          test -f output/qa.json
+          echo "tx=${TX}" >> "$GITHUB_OUTPUT"
+
+      # Read only: the publisher needs the earlier publications of this IG to
+      # build package-list.json and the history. The copy is a local git repo
+      # so that the publication can be diffed against it afterwards.
+      - name: Copy the existing web root (read only)
+        env:
+          CODE: ${{ steps.meta.outputs.code }}
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse --branch "$PUB_BRANCH" \
+            "https://github.com/${PUB_REPO}.git" pub
+          git -C pub sparse-checkout set "${WEB_DIR}/templates" "${WEB_DIR}/${CODE}"
+          mkdir -p "pub/${WEB_DIR}/templates" "pub/${WEB_DIR}/${CODE}"
+          git -C pub config user.name "github-actions[bot]"
+          git -C pub config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C pub remote remove origin
+
+      - name: Check that this version and description are new
+        run: |
+          PL="pub/${WEB_DIR}/${{ steps.meta.outputs.code }}/package-list.json"
+          [ -f "$PL" ] || exit 0
+          V="${{ steps.meta.outputs.version }}"
+          DESC=$(jq -r '.desc' source/publication-request.json)
+          if jq -e --arg v "$V" '.list[] | select(.version == $v)' "$PL" > /dev/null; then
+            echo "::error::${V} is already published. A version is never published twice; publish a new version."
+            exit 1
+          fi
+          if jq -e --arg d "$DESC" '.list[] | select(.desc == $d)' "$PL" > /dev/null; then
+            echo "::error::desc in publication-request.json is the same as for an earlier version. Describe this release."
+            exit 1
+          fi
+
+      - name: Check out FHIR IG registry and history template
+        run: |
+          git clone --depth 1 https://github.com/FHIR/ig-registry.git ig-registry
+          git clone --depth 1 https://github.com/HL7/fhir-ig-history-template.git fhir-ig-history-template
+
+      - name: Copy history page assets
+        uses: regionstockholm/FHIR-IG-Workflows/actions/history-assets@v1
+        with:
+          history-template: fhir-ig-history-template
+          ig-folder: pub/${{ env.WEB_DIR }}/${{ steps.meta.outputs.code }}
+
+      - name: Publish with IG Publisher
+        run: |
+          java -Xmx${{ inputs.java-memory }} -jar source/input-cache/publisher.jar -go-publish \
+            -source "$PWD/source" \
+            -web "$PWD/pub/${WEB_DIR}" \
+            -registry "$PWD/ig-registry/fhir-ig-list.json" \
+            -history "$PWD/fhir-ig-history-template" \
+            -templates "$PWD/pub/${WEB_DIR}/templates" \
+            -temp "$RUNNER_TEMP/publish" \
+            -zips "$RUNNER_TEMP/publish-zips" \
+            -tx "${{ steps.build.outputs.tx }}"
+
+      # Only what the publication changed or added, with paths from the root
+      # of the pub repo, so the zip can be unpacked over a checkout of it.
+      - name: Package the publication
+        id: pack
+        env:
+          PACKAGE_ID: ${{ steps.meta.outputs.package_id }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          RELEASE_DIR="$RUNNER_TEMP/release"
+          mkdir -p "$RELEASE_DIR"
+          git -C pub add -A "$WEB_DIR"
+          git -C pub diff --cached --name-only -z > "$RUNNER_TEMP/changed.txt"
+          if [ ! -s "$RUNNER_TEMP/changed.txt" ]; then
+            echo "::error::The publication changed nothing in the web root."
+            exit 1
+          fi
+          (cd pub && xargs -0 zip -q "$RELEASE_DIR/${PACKAGE_ID}-${VERSION}-publication.zip" < "$RUNNER_TEMP/changed.txt")
+          cp "source/output/package.tgz" "$RELEASE_DIR/${PACKAGE_ID}-${VERSION}.tgz" || true
+          echo "dir=${RELEASE_DIR}" >> "$GITHUB_OUTPUT"
+          ls -l "$RELEASE_DIR"
+
+      - name: Upload publication artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: publication-${{ steps.meta.outputs.package_id }}-${{ steps.meta.outputs.version }}
+          path: ${{ steps.pack.outputs.dir }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ steps.meta.outputs.package_id }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_DIR: ${{ steps.pack.outputs.dir }}
+        run: |
+          MODE=$(jq -r '.mode // "working"' source/publication-request.json)
+          FLAGS=()
+          [ "$MODE" = "milestone" ] || FLAGS+=(--prerelease)
+          {
+            jq -r '.desc' source/publication-request.json
+            echo
+            echo "Unpack the publication zip from the root of ${PUB_REPO} to publish this version."
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" "$RELEASE_DIR"/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "${PACKAGE_ID} ${VERSION}" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${FLAGS[@]}"
