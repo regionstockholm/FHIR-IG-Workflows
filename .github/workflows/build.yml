@@ -43,7 +43,7 @@ jobs:
             echo "deploy_path=branches/${SLUG}" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: regionstockholm/FHIR-IG-Workflows/actions/setup-ig-tools@v1
+      - uses: regionstockholm/fhir-ig-workflows/actions/setup-ig-tools@v1
         with:
           publisher-version: ${{ inputs.publisher-version }}
 
