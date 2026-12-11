@@ -45,7 +45,7 @@ permissions:
   contents: write
 jobs:
   release:
-    uses: regionstockholm/FHIR-IG-Workflows/.github/workflows/release.yml@v1
+    uses: regionstockholm/fhir-ig-workflows/.github/workflows/release.yml@v1
 ```
 
 ```yaml
@@ -59,7 +59,7 @@ permissions:
   contents: write
 jobs:
   build:
-    uses: regionstockholm/FHIR-IG-Workflows/.github/workflows/build.yml@v1
+    uses: regionstockholm/fhir-ig-workflows/.github/workflows/build.yml@v1
 ```
 
 `validate.yml`, `pr-qa.yml` and `cleanup.yml` are called the same way (see the permissions above; `cleanup` on `delete`, `pr-qa` on `pull_request`, `validate` on `push`/`pull_request`).
